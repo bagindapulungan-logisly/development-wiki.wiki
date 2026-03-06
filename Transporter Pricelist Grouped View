@@ -1,0 +1,723 @@
+## Overview
+
+The Transporter Pricelist Grouped View is a feature that allows transporters to view their paired pricelists organized by shipper, with multiple routes displayed in an expandable format. This improves usability when a transporter has multiple route agreements with the same shipper, allowing them to see all contracts per shipper at a glance.
+
+## Table of Contents
+
+- [Features](#features)
+- [Database Structure](#database-structure)
+- [Implementation Details](#implementation-details)
+- [Query Explanation](#query-explanation)
+- [Usage Guide](#usage-guide)
+- [API Reference](#api-reference)
+- [Testing](#testing)
+
+## Features
+
+- **Shipper-based Grouping**: Pricelists are grouped by shipper, with expandable rows showing all routes per shipper
+- **Smart Sorting**: Active pricelists (status=1) are always displayed at the top, with inactive (status=0) at the bottom
+- **Order Count Priority**: Shippers are sorted by order count (most orders first) to prioritize active business relationships
+- **Quick Search**: Direct shipper name search without opening filter panel
+- **Shared Subdistrict Matching**: Area filters now match based on overlapping kecamatan/subdistricts, allowing better route discovery (e.g., searching Jabodetabek will include Tangerang routes if they share subdistricts)
+- **Route Statistics**: Shows total routes, unique origin/destination areas per shipper, and order count
+- **Price Range Display**: Shows minimum, maximum, and average prices across all routes
+- **Active Status Tracking**: Displays how many routes are active vs total for each shipper
+- **Pagination**: Supports pagination with 20 shippers per page
+- **Filter Support**: All existing filters (area, truck type, rate type, TKBM, status) work seamlessly
+- **Non-Paired View**: Separate view for transporter's own prices (non-paired) with similar grouping
+
+## Database Structure
+
+### Primary Table: `area_price_transporter_paired`
+
+This table stores paired pricelist agreements between transporters and shippers.
+
+**Key Columns:**
+```sql
+id                      INT PRIMARY KEY
+shipper_id              INT (FK -> shipper.id)
+transporter_id          INT (FK -> transporter.id)
+pricelist_shipper_id    INT (FK -> area_price_shipper.id)
+id_area_origin          INT (FK -> ms_area.id)
+id_area_destination     INT (FK -> ms_area.id)
+id_location_origin      INT (FK -> shipper_location.id)
+id_location_destination INT (FK -> shipper_location.id)
+truck_id                INT (FK -> ms_truck_type.id)
+armada_id               INT (FK -> ms_armada_type.id)
+price                   INT
+source                  INT (1=predefined, 2=auto, 3=import, etc.)
+rate_type               INT (OrderDetail::UNIT_*)
+valid_from              DATE
+valid_to                DATE
+is_tkbm_included        INT (1=include, 2=exclude)
+sla_delivery            INT (days)
+max_tonnage             INT
+max_cbm                 INT
+status                  INT (0=inactive, 1=active)
+is_deleted              INT (0=active, 1=deleted)
+```
+
+**Indexes:**
+```sql
+idx-area_price_transporter_paired-shipper_id
+idx-area_price_transporter_paired-transporter_id (actually on status column)
+idx-area_price_transporter_paired-rate_type
+idx-area_price_transporter_paired-id_area_origin
+idx-area_price_transporter_paired-id_area_destination
+idx_paired_origin_active (status, is_deleted, id_location_origin) -- Composite
+```
+
+### Related Tables
+
+**`shipper`** - Customer/shipper information
+- `id`, `name`, `company_name`
+
+**`transporter`** - Transporter/vendor information
+- `id`, `name`, `company_name`
+
+**`ms_area`** - Geographic area definitions
+- `id`, `name`, `type` (province/city/district/subdistrict)
+
+**`ms_truck_type`** - Truck type master data
+- `id`, `name` (e.g., "CDD", "CDE", "Fuso")
+
+**`ms_armada_type`** - Armada type master data
+- `id`, `name` (e.g., "Box", "Engkel", "Tronton")
+
+**`ms_truck_armada`** - Combination of truck and armada types
+- `id`, `truck_type_id`, `armada_type_id`, `name` (e.g., "CDD Box")
+
+## Implementation Details
+
+### File Structure
+
+```
+transporter/
+├── controllers/
+│   └── PricelistController.php          # Controller with view mode toggle
+├── models/
+│   └── search/
+│       └── AreaPricePairedSearch.php    # Search model with grouping logic
+└── views/
+    └── pricelist/
+        ├── index.php                     # Main view with grouped/list modes
+        └── _search.php                   # Search form
+```
+
+### Search Model: `AreaPricePairedSearch`
+
+**Location:** `transporter/models/search/AreaPricePairedSearch.php`
+
+**Key Methods:**
+
+#### `searchIndex($params)` - Traditional List View
+Returns ActiveDataProvider with paginated individual pricelist records.
+
+**Query Flow:**
+1. Base filter: `transporter_id` from logged-in user
+2. Exclude location-specific prices: `id_location_origin IS NULL`
+3. Apply user filters (area, truck, status, etc.)
+4. Calculate distance-based sorting if area filters present
+5. Join with related tables (shipper, transporter, origin, destination, truck, armada)
+6. Return ActiveDataProvider with 20 records per page
+
+#### `searchIndexGrouped($params)` - Shipper-based Grouped View
+Returns array of shippers with nested route details, sorted by order count and status.
+
+**Query Flow:**
+1. Same base filters as `searchIndex()`
+2. Apply quick search filter for shipper name (parameter `q`)
+3. Apply shared subdistrict matching for area filters (using `getAreasWithSharedSubdistricts()`)
+4. Fetch ALL matching records ordered by status DESC (active first), then shipper_id, origin, destination, price
+5. Group by shipper_id in PHP
+6. Track all routes per shipper (no deduplication)
+7. Track area variants (unique origins and destinations)
+8. Calculate statistics per shipper (min/max/avg price, active count, route count)
+9. Query Order table to get order count per shipper
+10. Sort grouped results by order count DESC (most orders first)
+11. Apply pagination to grouped shippers (20 shippers per page)
+12. Return structured array with data and pagination metadata
+
+#### `searchNonPairedGrouped($params)` - Non-Paired Transporter's Own Prices
+Returns array of routes (grouped by origin, destination, truck combination) from `area_price_transporter` table.
+
+**Query Flow:**
+1. Base filter: `transporter_id` from logged-in user
+2. Apply user filters (truck, armada, status, rate_type)
+3. Apply shared subdistrict matching for area filters
+4. Fetch ALL matching records ordered by status DESC (active first), then origin, destination, price
+5. Group by route key (origin + destination + truck + armada)
+6. Apply pagination to grouped routes (20 routes per page)
+7. Return structured array with data and pagination metadata
+
+**Return Structure (Non-Paired):**
+```php
+[
+    'data' => [
+        [
+            'origin' => MsArea,
+            'destination' => MsArea,
+            'truck' => MsTruckType,
+            'armada' => MsArmadaType,
+            'truck_armada' => MsTruckArmada,
+            'price' => int,
+            'rate_type' => int,
+            'status' => int,
+            'created_at' => string,
+        ],
+        // ...
+    ],
+    'pagination' => [
+        'total' => int,
+        'totalContracts' => int,
+        'page' => int,
+        'perPage' => 20,
+        'totalPages' => int,
+    ],
+]
+```
+
+**Return Structure (Paired):**
+```php
+[
+    'data' => [
+        [
+            'shipper_id' => 10,
+            'shipper' => [Shipper object],
+            'route_count' => 5,                    // Unique routes for this shipper
+            'min_price' => 1500000,
+            'max_price' => 2500000,
+            'avg_price' => 1900000,
+            'active_count' => 4,                   // Active routes
+            'total_count' => 5,                    // Total routes
+            'routes' => [
+                [AreaPricePaired object 1],        // Route 1
+                [AreaPricePaired object 2],        // Route 2
+                [AreaPricePaired object 3],        // Route 3
+                // ...
+            ],
+            'area_variants' => [
+                'origin' => [
+                    331 => [MsArea object],        // Jakarta Selatan
+                    445 => [MsArea object],        // Bandung
+                ],
+                'destination' => [
+                    550 => [MsArea object],        // Surabaya
+                    // ...
+                ],
+            ],
+        ],
+        // ... more shippers
+    ],
+    'pagination' => [
+        'total' => 20,          // Total shippers
+        'page' => 1,            // Current page
+        'perPage' => 20,        // Shippers per page
+        'totalPages' => 1,      // Total pages
+    ],
+]
+```
+
+### Controller: `PricelistController`
+
+**Location:** `transporter/controllers/PricelistController.php`
+
+#### `actionIndex()`
+```php
+public function actionIndex()
+{
+    $searchModel = new AreaPricePairedSearch();
+    $result = $searchModel->searchIndexGrouped(Yii::$app->request->queryParams);
+    $grouped = $result['data'];
+    $pagination = $result['pagination'];
+    return $this->render('index', compact('searchModel', 'grouped', 'pagination'));
+}
+```
+
+**URL Parameters:**
+- `?page=2` - Page number for pagination
+- `?q=shipper_name` - Quick search by shipper name
+- `?AreaPricePairedSearch[id_area_origin]=331` - Filter by origin area
+- `?AreaPricePairedSearch[status]=1` - Filter by status
+
+## Query Explanation
+
+### Base Query with Joins
+
+```sql
+SELECT 
+    `area_price_transporter_paired`.*,
+    -- Shipper information
+    `shipper`.`id` AS `shipper__id`,
+    `shipper`.`name` AS `shipper__name`,
+    -- Origin area information
+    `origin`.`id` AS `origin__id`,
+    `origin`.`name` AS `origin__name`,
+    -- Destination area information
+    `destination`.`id` AS `destination__id`,
+    `destination`.`name` AS `destination__name`,
+    -- Truck type information
+    `truck`.`id` AS `truck__id`,
+    `truck`.`name` AS `truck__name`,
+    -- Armada type information
+    `armada`.`id` AS `armada__id`,
+    `armada`.`name` AS `armada__name`,
+    -- Combined truck-armada information
+    `ms_truck_armada`.`id` AS `ms_truck_armada__id`,
+    `ms_truck_armada`.`name` AS `ms_truck_armada__name`
+FROM `area_price_transporter_paired`
+LEFT JOIN `shipper` 
+    ON `area_price_transporter_paired`.`shipper_id` = `shipper`.`id`
+LEFT JOIN `ms_area` AS `origin` 
+    ON `area_price_transporter_paired`.`id_area_origin` = `origin`.`id`
+LEFT JOIN `ms_area` AS `destination` 
+    ON `area_price_transporter_paired`.`id_area_destination` = `destination`.`id`
+LEFT JOIN `ms_truck_type` AS `truck` 
+    ON `area_price_transporter_paired`.`truck_id` = `truck`.`id`
+LEFT JOIN `ms_armada_type` AS `armada` 
+    ON `area_price_transporter_paired`.`armada_id` = `armada`.`id`
+LEFT JOIN `ms_truck_armada` 
+    ON `area_price_transporter_paired`.`truck_id` = `ms_truck_armada`.`truck_type_id` 
+    AND `area_price_transporter_paired`.`armada_id` = `ms_truck_armada`.`armada_type_id`
+WHERE 
+    `area_price_transporter_paired`.`transporter_id` = :transporter_id
+    AND `area_price_transporter_paired`.`id_location_origin` IS NULL
+    AND `area_price_transporter_paired`.`id_location_destination` IS NULL
+    AND `area_price_transporter_paired`.`is_deleted` = 0
+ORDER BY 
+    `area_price_transporter_paired`.`status` DESC,  -- Active (1) before inactive (0)
+    `area_price_transporter_paired`.`shipper_id` ASC,
+    `area_price_transporter_paired`.`id_area_origin` ASC,
+    `area_price_transporter_paired`.`id_area_destination` ASC,
+    `area_price_transporter_paired`.`price` ASC;
+```
+
+### Join Explanations
+
+#### 1. Shipper Join
+```sql
+LEFT JOIN `shipper` 
+    ON `area_price_transporter_paired`.`shipper_id` = `shipper`.`id`
+```
+**Purpose:** Get shipper name and company information to display in the expandable rows.  
+**Type:** LEFT JOIN ensures we keep pricelist records even if shipper is deleted (shouldn't happen due to FK constraint).
+
+#### 2. Origin Area Join
+```sql
+LEFT JOIN `ms_area` AS `origin` 
+    ON `area_price_transporter_paired`.`id_area_origin` = `origin`.`id`
+```
+**Purpose:** Get the origin area name (e.g., "Jakarta Selatan", "Bandung") for the "Area Muat" column.  
+**Alias:** `origin` to distinguish from destination area join.  
+**Display:** Shown in separate "Area Muat" column in both grouped and list views.
+
+#### 3. Destination Area Join
+```sql
+LEFT JOIN `ms_area` AS `destination` 
+    ON `area_price_transporter_paired`.`id_area_destination` = `destination`.`id`
+```
+**Purpose:** Get the destination area name for the "Area Bongkar" column.  
+**Alias:** `destination` to avoid column name conflicts with origin.  
+**Display:** Shown in separate "Area Bongkar" column, allowing independent sorting and filtering.
+
+#### 4. Truck Type Join
+```sql
+LEFT JOIN `ms_truck_type` AS `truck` 
+    ON `area_price_transporter_paired`.`truck_id` = `truck`.`id`
+```
+**Purpose:** Get truck type name (e.g., "CDD", "Fuso", "Tronton").  
+**Used for:** Display and filtering by truck type.
+
+#### 5. Armada Type Join
+```sql
+LEFT JOIN `ms_armada_type` AS `armada` 
+    ON `area_price_transporter_paired`.`armada_id` = `armada`.`id`
+```
+**Purpose:** Get armada type name (e.g., "Box", "Engkel", "Wing Box").  
+**Used for:** Display and filtering by armada type.
+
+#### 6. Truck-Armada Combination Join (Composite)
+```sql
+LEFT JOIN `ms_truck_armada` 
+    ON `area_price_transporter_paired`.`truck_id` = `ms_truck_armada`.`truck_type_id` 
+    AND `area_price_transporter_paired`.`armada_id` = `ms_truck_armada`.`armada_type_id`
+```
+**Purpose:** Get the combined truck-armada name (e.g., "CDD Box", "Fuso Wing Box").  
+**Why Composite Join:** Matches on BOTH truck_type_id AND armada_type_id to get the exact combination.  
+**Used for:** Display in the route summary row, simpler than concatenating truck + armada separately.
+
+### Grouping Logic (PHP-side)
+
+After fetching all records, PHP groups them by shipper and tracks unique routes:
+
+```php
+$shipperId = $item->shipper_id;
+
+if (!isset($grouped[$shipperId])) {
+    $grouped[$shipperId] = [
+        'shipper_id' => $shipperId,
+        'shipper' => $item->shipper,
+        'route_count' => 0,
+        'routes' => [],
+        'area_variants' => ['origin' => [], 'destination' => []],
+        // ... statistics
+    ];
+}
+
+// Track unique routes per shipper
+$routeKey = sprintf(
+    '%d_%d_%d_%d_%d',
+    $item->id_area_origin,
+    $item->id_area_destination,
+    $item->truck_id,
+    $item->armada_id,
+    $item->rate_type
+);
+
+if (!isset($grouped[$shipperId]['routes'][$routeKey])) {
+    $grouped[$shipperId]['routes'][$routeKey] = $item;
+    $grouped[$shipperId]['route_count']++;
+}
+```
+
+**Why Group by Shipper?**
+- Transporters want to see all contracts with each shipper in one place
+- Easier to identify which shippers have the most/least routes
+- Better for relationship management and contract negotiation
+- Matches business workflow: "What routes do we cover for Shipper X?"
+
+**Route Uniqueness:**
+- Routes are considered unique based on: origin, destination, truck, armada, rate type
+- Multiple routes for same shipper are displayed in expandable detail table
+- Area variants track all unique pickup and delivery locations per shipper
+
+### Filter Application
+
+#### Area Filter with Shared Subdistrict Matching
+When filtering by area (e.g., `id_area_origin=331`), the system now uses shared subdistrict matching instead of simple expansion:
+
+```php
+$originAreas = $this->getAreasWithSharedSubdistricts($this->id_area_origin);
+// Example: Searching for Jabodetabek (area 100)
+// 1. Gets all subdistricts belonging to Jabodetabek
+// 2. Finds all areas that contain ANY of those subdistricts
+// 3. Returns: [100, 101, 102, ...] (includes Tangerang if it shares subdistricts)
+$query->andFilterWhere(['in', 'id_area_origin', $originAreas]);
+```
+
+**How It Works:**
+1. Retrieves all subdistricts (kecamatan) that belong to the searched area
+2. Finds all other areas that contain ANY of those subdistricts
+3. Matches pricelists from all overlapping areas
+
+**Why Shared Subdistrict Matching?**
+- More intelligent matching than simple parent-child relationships
+- Area "Jabodetabek" might share subdistricts with "Tangerang"
+- If Tangerang has routes to Surabaya, they'll appear when searching Jabodetabek → Surabaya
+- Better route discovery for transporters managing overlapping geographic coverage
+- Matches real-world business logic where areas overlap at subdistrict level
+
+#### Truck Type Filter with Decomposition
+When filtering by `truck_type_id` (ms_truck_armada.id):
+
+```php
+if ($this->truck_type_id) {
+    $getTruck = MsTruckArmada::findOne($this->truck_type_id);
+    $this->truck_id = $getTruck->truck_type_id;    // e.g., 1
+    $this->armada_id = $getTruck->armada_type_id;  // e.g., 2
+}
+$query->andFilterWhere([
+    'truck_id' => $this->truck_id,
+    'armada_id' => $this->armada_id,
+]);
+```
+
+**Why Decompose?**
+- User selects "CDD Box" (id=5 in ms_truck_armada)
+- Database stores truck_id=1 and armada_id=2 separately
+- We decompose to filter on both columns
+
+## Usage Guide
+
+### For End Users
+
+#### Accessing the Grouped View
+1. Navigate to **Kontrak Harga** menu in transporter dashboard
+2. View shows shippers grouped with their routes
+3. Use quick search box to find specific shipper by name
+4. Use filter button for advanced filtering by area, truck type, status, etc.
+5. Click "Request Tambah Kontrak" button to request new contracts via email
+
+#### Quick Search
+- **Location:** Top right, next to Filter button
+- **Function:** Search shipper names directly
+- **Usage:** Type shipper name and press Enter
+- **Behavior:** Filters results immediately, resets to page 1
+
+#### Request New Contract
+- **Button:** Green "Request Tambah Kontrak" button (top right)
+- **Action:** Opens Gmail compose in new tab
+- **Pre-filled:** Subject, body with transporter name and template
+- **Recipient:** tm@logisly.com (TM team)
+- **Benefits:** Stay in browser, professional email template
+
+#### Understanding the Display
+
+**Grouped View - Shipper Summary Row:**
+
+| Column | Description | Example |
+|--------|-------------|---------|
+| **Expand Icon** | Click to show/hide route details | `>` or `v` |
+| **Shipper** | Shipper company name | PT. Unilever Indonesia |
+| **Order** | Total orders from this shipper | 150 (displayed in badge) |
+| **Rute** | Total routes (not unique, all items) | 5 Rute (badge) |
+| **Muat** | Unique origin areas count | 2 Area (badge) |
+| **Bongkar** | Unique destination areas count | 3 Area (badge) |
+| **Range Harga** | Min - Max prices across all routes | Rp9,200,000 - Rp12,000,000<br>~Rp10,133,333 |
+| **Aktif** | Active/Total routes | 4/5 (green=has active, gray=all inactive) |
+
+**Note:** Shippers are sorted by order count (descending), so shippers with the most orders appear first.
+
+**Compact Design Features:**
+- Fixed column widths prevent horizontal scrolling
+- Smaller badges (10px font) save space
+- Abbreviated "Rute", "Muat", "Bongkar", "Aktif" headers
+- Tilde (~) for average price instead of "Rata-rata:"
+- Numbers only in badges ("5" instead of "5 Rute" in badge)
+
+**Expanded Route Details:**
+When clicked, shows compact table with:
+
+| Column | Description | Display |
+|--------|-------------|---------|  
+| **#** | Route number | 1, 2, 3... |
+| **Muat** | Origin area name | Jakarta Selatan |
+| **Bongkar** | Destination area name | Bandung |
+| **Armada** | Vehicle type | CDD Box |
+| **Unit** | Pricing unit | Ritase, Ton, CBM |
+| **Harga** | Price (teal color) | Rp9,200,000 |
+| **TKBM** | Include/Exclude | ✓ (green) / ✗ (gray) |
+| **SLA** | Delivery days | 2, 3, - |
+| **Berlaku** | Valid period | 01/01/26<br>31/12/26 |
+| **Status** | Active/Inactive | ✓ (green) / ○ (gray) |
+
+**UI Optimizations:**
+- Small font (10-11px) in detail table
+- Icons instead of text badges (✓/✗ for TKBM, ✓/○ for status)
+- Short date format (d/m/y instead of d M Y)
+- Min-width constraints on area columns (120px) for readability
+- Tight padding (6px) for compact rows
+
+### For Developers
+
+#### Adding New Filters
+
+**Step 1:** Add to search model rules:
+```php
+// transporter/models/search/AreaPricePairedSearch.php
+public function rules()
+{
+    return [
+        // ...existing rules...
+        [['new_filter_field'], 'safe'],
+    ];
+}
+```
+
+**Step 2:** Apply filter in both search methods:
+```php
+public function searchIndex($params)
+{
+    // ...
+    $query->andFilterWhere([
+        'new_filter_field' => $this->new_filter_field,
+    ]);
+}
+
+public function searchIndexGrouped($params)
+{
+    // ...
+    $query->andFilterWhere([
+        'new_filter_field' => $this->new_filter_field,
+    ]);
+}
+```
+
+**Step 3:** Add to search form:
+```php
+// transporter/views/pricelist/_search.php
+<?= $form->field($model, 'new_filter_field')->dropDownList([...]) ?>
+```
+
+#### Modifying Grouping Logic
+
+To group by different criteria, modify the route key in `searchIndexGrouped()`:
+
+```php
+// Example: Group by origin and truck only (ignore destination)
+$routeKey = sprintf(
+    '%d_%d_%d',
+    $item->id_area_origin,
+    $item->truck_id,
+    $item->armada_id
+);
+```
+
+**Important:** Also update the group initialization and view display to match:
+```php
+if (!isset($grouped[$routeKey])) {
+    $grouped[$routeKey] = [
+        // Remove destination-related fields if not grouping by it
+        // Add any new grouping fields
+    ];
+}
+```
+
+## API Reference
+
+### Search Parameters
+
+All parameters use `AreaPricePairedSearch` prefix in query string:
+
+```
+GET /pricelist/index?AreaPricePairedSearch[param]=value
+```
+
+**Available Parameters:**
+
+| Parameter | Type | Description | Example |
+|-----------|------|-------------|---------|
+| `id_area_origin` | int | Origin area ID (Area Muat) | `331` |
+| `id_area_destination` | int | Destination area ID (Area Bongkar) | `445` |
+| `truck_type_id` | int | Truck-armada combination ID (ms_truck_armada.id) | `5` |
+| `truck_id` | int | Truck type ID (alternative to truck_type_id) | `1` |
+| `armada_id` | int | Armada type ID (alternative to truck_type_id) | `2` |
+| `rate_type` | int | Rate type (1=per trip, 2=per ton, etc.) | `1` |
+| `is_tkbm_included` | int | TKBM inclusion (1=include, 2=exclude) | `1` |
+| `status` | int | Status (0=inactive, 1=active) | `1` |
+| `source` | int | Price source (1=predefined, 2=auto, etc.) | `1` |
+| `shipper_id` | int | Filter by specific shipper | `10` |
+
+**Additional Parameters:**
+
+| Parameter | Type | Description | Values |
+|-----------|------|-------------|--------|
+| `q` | string | Quick search by shipper name | `Unilever`, `Indofood` |
+| `page` | int | Page number | `1`, `2`, `3`, ... |
+
+### Response Structure
+
+#### Grouped View (Default)
+```php
+[
+    'data' => [
+        [
+            'shipper_id' => int,
+            'shipper' => Shipper,            // Shipper object
+            'route_count' => int,            // Total unique routes for shipper
+            'min_price' => int,              // Lowest price across all routes
+            'max_price' => int,              // Highest price across all routes
+            'avg_price' => int,              // Average price (rounded)
+            'active_count' => int,           // Number of active routes
+            'total_count' => int,            // Total routes
+            'order_count' => int,            // Total orders from this shipper
+            'routes' => [                    // Array of AreaPricePaired objects
+                AreaPricePaired,
+                AreaPricePaired,
+                ...
+            ],
+            'area_variants' => [
+                'origin' => [                // Unique origin areas
+                    int => MsArea,
+                    ...
+                ],
+                'destination' => [           // Unique destination areas
+                    int => MsArea,
+                    ...
+                ],
+            ],
+        ],
+        ...
+    ],
+    'pagination' => [
+        'total' => int,                      // Total shippers
+        'page' => int,                       // Current page
+        'perPage' => int,                    // Shippers per page (20)
+        'totalPages' => int,                 // Total pages
+    ],
+]
+```
+
+## Changelog
+
+### Version 2.1 (January 2026)
+- **NEW:** Active status prioritization in all search methods
+  - `searchIndex()` now ensures active items (status=1) appear at top in all sorting scenarios
+  - Custom `orderBy()` preserves status sorting when area filters or distance sorting applied
+  - `searchIndexGrouped()` and `searchNonPairedGrouped()` also sort by status DESC first
+- **NEW:** Order count tracking and sorting
+  - Added `order_count` field to grouped results
+  - Shippers sorted by order count (most orders first) to prioritize active relationships
+  - Queries Order table to count total orders per shipper assigned to current transporter
+- **IMPROVED:** Shared subdistrict matching for area filters
+  - New `getAreasWithSharedSubdistricts()` method for intelligent area matching
+  - Matches areas based on overlapping kecamatan/subdistricts, not just parent-child
+  - Enables cross-area route discovery (e.g., Jabodetabek ↔ Tangerang)
+  - Applied to both paired and non-paired grouped searches
+- **IMPROVED:** Route tracking in grouped view
+  - Changed from unique route deduplication to showing all route items
+  - `route_count` now reflects total items, not unique routes
+  - Better represents actual contract count per shipper
+- **NEW:** Non-paired pricelist view
+  - `searchNonPairedGrouped()` method for transporter's own prices
+  - Uses `area_price_transporter` table instead of paired table
+  - Groups by route (origin + destination + truck combination)
+  - Supports same filtering and status sorting as paired view
+
+### Version 2.0 (January 2026)
+- **BREAKING:** Switched grouping from route-based to shipper-based
+  - Main rows now show shippers instead of routes
+  - Expandable rows show all routes per shipper (not shippers per route)
+  - Better alignment with business workflow and relationship management
+- **REMOVED:** Dual view mode toggle (grouped/list)
+  - Grouped view is now the only view mode
+  - Simplified UI and reduced cognitive load
+  - Controller always uses `searchIndexGrouped()`
+- **NEW:** Quick search functionality
+  - Search box for direct shipper name filtering
+  - Press Enter to search without opening filter panel
+  - Parameter `q` for shipper name search
+  - Resets to page 1 on new search
+- **NEW:** Email CTA button
+  - "Request Tambah Kontrak" button with Gmail compose link
+  - Opens in new browser tab (not mail app)
+  - Pre-filled subject and body template
+  - Includes transporter name automatically
+  - Sends to tm@logisly.com
+- **IMPROVED:** Compact UI design
+  - Fixed table layout with `table-layout: fixed`
+  - Specific column widths to prevent horizontal overflow
+  - Removed `table-responsive` wrapper (no horizontal scroll)
+  - Smaller fonts (10-11px) in detail tables
+  - Icons instead of text badges (✓/✗ for TKBM, ✓/○ for status)
+  - Abbreviated column headers ("Rute", "Muat", "Bongkar", "Aktif")
+  - Tighter padding (6px vs 12px)
+  - Short date format (d/m/y)
+  - Tilde (~) prefix for average price
+- **IMPROVED:** Route statistics per shipper
+  - Shows total unique routes per shipper
+  - Tracks unique origin and destination areas
+  - Price range across all shipper's routes
+  - Active/total route count
+
+### Version 1.0 (Initial Release)
+- Initial implementation of grouped view
+- Route-based grouping by origin, destination, truck, armada, rate type
+- Separate "Area Muat" and "Area Bongkar" columns for better clarity
+- Expandable rows for shipper details
+- Price statistics (min/max/average)
+- Active status tracking
+- Pagination support (20 routes per page)
+- View mode toggle (grouped/list)
+- Filter integration with existing search form
+- Feather icon set for consistent UI
